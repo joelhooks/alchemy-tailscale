@@ -14,7 +14,15 @@ import { Credentials } from "../src/credentials.ts";
 import type { Transport } from "../src/transport.ts";
 import { transportLayer } from "../src/transport.ts";
 import type { Providers, SettingsProps } from "../src/resources.ts";
-import { DeviceTags, Dns, PolicyFile, providerLayer, Settings } from "../src/resources.ts";
+import {
+  DeviceTags,
+  Dns,
+  PolicyFile,
+  providerLayer,
+  Service,
+  ServiceHost,
+  Settings,
+} from "../src/resources.ts";
 
 const kinds = ["PolicyFile", "Dns", "DeviceTags", "Settings"] as const;
 const mismatchPath = {
@@ -376,4 +384,256 @@ describe.each(kinds)("%s engine planning", (kind) => {
       expect(f.requests.every((method) => method === "GET")).toBe(true);
     },
   );
+});
+
+const serviceProps = {
+  comment: "Example",
+  name: "svc:example",
+  ports: ["tcp:443"],
+  tags: ["tag:example"],
+};
+const serviceStack = (service = true, host = false, props = serviceProps) =>
+  Effect.gen(function* buildServiceStack() {
+    const stack: StackSpec<void> = {
+      actions: {},
+      bindings: {},
+      name: "Fixture",
+      output: undefined,
+      resources: {},
+      stage: "test",
+    };
+    yield* Effect.gen(function* declareServiceResources() {
+      if (service) {
+        yield* Service("Service", props);
+      }
+      if (host) {
+        yield* ServiceHost("Host", { deviceId: "example-device", service: "svc:example" });
+      }
+    }).pipe(Effect.provideService(Stack, stack));
+    return stack;
+  });
+const approvalBody = (value: unknown): boolean | undefined => {
+  if (value !== null && typeof value === "object" && "approved" in value) {
+    const { approved: result } = value;
+    return typeof result === "boolean" ? result : undefined;
+  }
+  return undefined;
+};
+const portsFromBody = (value: unknown): string[] | undefined => {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    !("ports" in value) ||
+    !Array.isArray(value.ports)
+  ) {
+    return undefined;
+  }
+  const ports: unknown[] = value.ports;
+  return ports.every((port) => typeof port === "string")
+    ? ports.filter((port): port is string => typeof port === "string")
+    : undefined;
+};
+const serviceFixture = (missing = false, notHosting = false, forbidden = false) => {
+  const requests: { method: string; path: string; body?: unknown }[] = [];
+  let live = {
+    addrs: ["100.64.0.1", "fd7a:115c:a1e0::1"],
+    comment: "Example",
+    name: "svc:example",
+    ports: ["tcp:443"],
+    tags: ["tag:example"],
+  };
+  let serviceExists = !missing;
+  let approved = false;
+  const http = Layer.succeed(
+    HttpClient.HttpClient,
+    HttpClient.make((request) =>
+      Effect.sync(() => {
+        const path = new URL(request.url).pathname;
+        const body =
+          request.body._tag === "Uint8Array"
+            ? (JSON.parse(new TextDecoder().decode(request.body.body)) as unknown)
+            : undefined;
+        requests.push({ method: request.method, path, ...(body === undefined ? {} : { body }) });
+        if (
+          path.includes("/services/svc%3Aexample/device/example-device/approved") ||
+          path.includes("/services/svc:example/device/example-device/approved")
+        ) {
+          if (forbidden) {
+            return HttpResponse.fromWeb(request, new Response("{}", { status: 403 }));
+          }
+          if (notHosting) {
+            return HttpResponse.fromWeb(request, new Response("{}", { status: 400 }));
+          }
+          if (request.method === "POST") {
+            const requested = approvalBody(body);
+            if (requested !== undefined) {
+              approved = requested;
+            }
+          }
+          return HttpResponse.fromWeb(request, Response.json({ approved }));
+        }
+        if (path.includes("/services/")) {
+          if (!serviceExists && request.method === "GET") {
+            return HttpResponse.fromWeb(request, new Response("{}", { status: 404 }));
+          }
+          if (request.method === "PUT") {
+            const ports = portsFromBody(body);
+            if (ports !== undefined) {
+              live = { ...live, ports };
+            }
+            serviceExists = true;
+          }
+          return HttpResponse.fromWeb(request, Response.json(live));
+        }
+        throw new Error(`Unexpected service fixture request: ${request.method} ${path}`);
+      }),
+    ),
+  );
+  const credentials = Layer.succeed(Credentials, {
+    tailnet: "example.com",
+    token: () => Effect.succeed(Redacted.make("synthetic-token")),
+  });
+  const providers = providerLayer().pipe(
+    Layer.provideMerge(transportLayer),
+    Layer.provide(credentials),
+    Layer.provide(http),
+  );
+  const run = async <A, E>(effect: Effect.Effect<A, E, Providers | Transport | State>) =>
+    await Effect.runPromise(
+      effect.pipe(
+        Effect.provide(providers),
+        Effect.provide(inMemoryState()),
+        Effect.provideService(AdoptPolicy, true),
+      ),
+    );
+  return {
+    requests,
+    run,
+    setLive: (value: typeof live) => {
+      live = value;
+    },
+  };
+};
+
+it("plans exact Service adoption, refuses drift, updates owned state, and retains on removal", async () => {
+  const f = serviceFixture();
+  await f.run(
+    Effect.gen(function* serviceAdoptionAndUpdate() {
+      const initial = yield* serviceStack();
+      const adoption = yield* Plan.make(initial);
+      expect(adoption.resources.Service?.action).toBe("adopted");
+      const store = yield* yield* State;
+      const adopted = adoption.resources.Service;
+      if (adopted?.action !== "adopted") {
+        throw new Error("Expected adopted Service");
+      }
+      yield* store.set({ fqn: "Service", stack: "Fixture", stage: "test", value: adopted.state });
+      const changed = yield* serviceStack(true, false, { ...serviceProps, ports: ["tcp:8443"] });
+      const plan = yield* Plan.make(changed);
+      expect(plan.resources.Service?.action).toBe("update");
+      yield* applySettings(changed, plan);
+      expect(f.requests.some(({ method }) => method === "PUT")).toBe(true);
+      const empty = { ...initial, resources: {} };
+      expect((yield* Plan.make(empty)).deletions.Service?.state.removalPolicy).toBe("retain");
+    }),
+  );
+  expect(f.requests.some((request) => request.method === "PUT")).toBe(true);
+});
+
+it("fails drifted cold Service adoption before Alchemy labels it adopted", async () => {
+  const f = serviceFixture();
+  const exit = await f.run(
+    Effect.gen(function* exit() {
+      return yield* Plan.make(
+        yield* serviceStack(true, false, { ...serviceProps, ports: ["tcp:8443"] }),
+      ).pipe(Effect.exit);
+    }),
+  );
+  expect(Exit.findErrorOption(exit)).toMatchObject({
+    _tag: "Some",
+    value: { _tag: "AdoptionMismatch", paths: ["service.ports"] },
+  });
+  expect(f.requests.every(({ method }) => method === "GET")).toBe(true);
+});
+
+it("refuses owned Service drift before update", async () => {
+  const f = serviceFixture();
+  const exit = await f.run(
+    Effect.gen(function* ownedServiceDrift() {
+      const stack = yield* serviceStack();
+      const adoption = yield* Plan.make(stack);
+      const adopted = adoption.resources.Service;
+      if (adopted?.action !== "adopted") {
+        throw new Error("Expected adopted Service");
+      }
+      const store = yield* yield* State;
+      yield* store.set({ fqn: "Service", stack: "Fixture", stage: "test", value: adopted.state });
+      f.setLive({
+        addrs: ["100.64.0.1", "fd7a:115c:a1e0::1"],
+        comment: "Changed outside Alchemy",
+        name: "svc:example",
+        ports: ["tcp:443"],
+        tags: ["tag:example"],
+      });
+      return yield* Plan.make(stack).pipe(Effect.exit);
+    }),
+  );
+  expect(Exit.findErrorOption(exit)).toMatchObject({
+    _tag: "Some",
+    value: { _tag: "AdoptionMismatch", paths: ["service.comment"] },
+  });
+});
+
+it("creates Service with PUT and reads it back", async () => {
+  const f = serviceFixture(true);
+  await f.run(
+    Effect.gen(function* serviceCreation() {
+      const stack = yield* serviceStack();
+      const plan = yield* Plan.make(stack);
+      expect(plan.resources.Service?.action).toBe("create");
+      yield* applySettings(stack, plan);
+    }),
+  );
+  expect(f.requests.map(({ method }) => method)).toEqual(["GET", "GET", "PUT", "GET"]);
+});
+
+it("approves and reads back a ServiceHost, reports non-hosts, and unapproves on removal", async () => {
+  const f = serviceFixture();
+  await f.run(
+    Effect.gen(function* serviceHostLifecycle() {
+      const stack = yield* serviceStack(false, true);
+      const plan = yield* Plan.make(stack);
+      expect(plan.resources.Host?.action).toBe("adopted");
+      yield* applySettings(stack, plan);
+      expect(
+        f.requests.some(({ method, body }) => method === "POST" && approvalBody(body) === true),
+      ).toBe(true);
+      const removal = { ...stack, resources: {} };
+      const removePlan = yield* Plan.make(removal);
+      yield* applySettings(removal, removePlan);
+      expect(
+        f.requests.some(({ method, body }) => method === "POST" && approvalBody(body) === false),
+      ).toBe(true);
+    }),
+  );
+  const blocked = serviceFixture(false, true);
+  const exit = await blocked.run(
+    Effect.gen(function* exit() {
+      return yield* Plan.make(yield* serviceStack(false, true)).pipe(Effect.exit);
+    }),
+  );
+  expect(Exit.findErrorOption(exit)).toMatchObject({
+    _tag: "Some",
+    value: { _tag: "ServiceHostNotAdvertising" },
+  });
+  const scopeFailure = serviceFixture(false, false, true);
+  const scopeExit = await scopeFailure.run(
+    Effect.gen(function* missingServiceScope() {
+      return yield* Plan.make(yield* serviceStack(false, true)).pipe(Effect.exit);
+    }),
+  );
+  expect(Exit.findErrorOption(scopeExit)).toMatchObject({
+    _tag: "Some",
+    value: { _tag: "InsufficientScope", scope: "devices:core" },
+  });
 });

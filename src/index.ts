@@ -6,8 +6,13 @@ import { credentialsFromEnvironment } from "./credentials.ts";
 import { transportLayer } from "./transport.ts";
 import { providerLayer } from "./resources.ts";
 
-export { Credentials, credentialsFromEnvironment } from "./credentials.ts";
-export { Transport, transportLayer } from "./transport.ts";
+export {
+  Credentials,
+  ServiceCredentials,
+  credentialsFromEnvironment,
+  serviceCredentialsFromEnvironment,
+} from "./credentials.ts";
+export { ServiceTransport, Transport, serviceTransportLayer, transportLayer } from "./transport.ts";
 export * from "./errors.ts";
 export {
   AuthKey,
@@ -17,6 +22,8 @@ export {
   PolicyFile,
   Providers,
   Settings,
+  Service,
+  ServiceHost,
 } from "./resources.ts";
 export type {
   AuthKeyAttributes,
@@ -29,6 +36,10 @@ export type {
   PolicyFileProps,
   SettingsAttributes,
   SettingsProps,
+  ServiceAttributes,
+  ServiceProps,
+  ServiceHostAttributes,
+  ServiceHostProps,
 } from "./resources.ts";
 export * as Client from "./generated/client.ts";
 

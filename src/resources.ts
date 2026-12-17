@@ -6,18 +6,22 @@ import { Resource } from "alchemy/Resource";
 import * as Provider from "alchemy/Provider";
 import { Unowned } from "alchemy/AdoptPolicy";
 import { deepEqual, isResolved } from "alchemy/Diff";
-import { Credentials } from "./credentials.ts";
+import { Credentials, serviceCredentialsFromEnvironment } from "./credentials.ts";
+import { ServiceTransport, serviceTransportLayer } from "./transport.ts";
 import type { Transport } from "./transport.ts";
 import * as Api from "./generated/client.ts";
 import { changedPaths, mismatch } from "./mismatch.ts";
 import {
   DeviceLifecycleRefused,
   InvalidResponse,
+  InsufficientScope,
+  InvalidServiceProps,
   InvalidSettingsProps,
   KeyReplacementRequired,
   MissingEtag,
   PolicyValidationFailed,
   SecretDeliveryFailed,
+  ServiceHostNotAdvertising,
   UnsafeDnsWrite,
   UnsafeSettingsOmission,
 } from "./errors.ts";
@@ -68,6 +72,48 @@ export type Settings = Resource<
 >;
 export const Settings = Resource<Settings>("Tailscale.Settings", {
   defaultRemovalPolicy: "retain",
+});
+
+export interface ServiceProps {
+  readonly name: string;
+  readonly ports: readonly string[];
+  readonly comment?: string;
+  readonly tags?: readonly string[];
+}
+export interface ServiceAttributes {
+  readonly tailnet: string;
+  readonly name: string;
+  readonly addrs: readonly string[];
+  readonly _managed: ReturnType<typeof serviceProjection>;
+}
+export type Service = Resource<
+  "Tailscale.Service",
+  ServiceProps,
+  ServiceAttributes,
+  never,
+  Providers
+>;
+export const Service = Resource<Service>("Tailscale.Service", { defaultRemovalPolicy: "retain" });
+
+export interface ServiceHostProps {
+  readonly service: string;
+  readonly deviceId: string;
+}
+export interface ServiceHostAttributes {
+  readonly service: string;
+  readonly deviceId: string;
+  readonly approved: boolean;
+  readonly autoApproved: boolean;
+}
+export type ServiceHost = Resource<
+  "Tailscale.ServiceHost",
+  ServiceHostProps,
+  ServiceHostAttributes,
+  never,
+  Providers
+>;
+export const ServiceHost = Resource<ServiceHost>("Tailscale.ServiceHost", {
+  defaultRemovalPolicy: "destroy",
 });
 
 export interface DeviceTagsProps {
@@ -407,6 +453,250 @@ export const settingsService = Effect.gen(function* settingsService() {
   } satisfies Provider.ProviderServiceInput<Settings, Transport, Transport, never, Transport>;
 });
 
+const ServiceInfo = Schema.Struct({
+  addrs: Schema.optionalKey(Schema.Array(Schema.String)),
+  comment: Schema.optionalKey(Schema.String),
+  displayName: Schema.optionalKey(Schema.String),
+  name: Schema.optionalKey(Schema.String),
+  ports: Schema.optionalKey(Schema.Array(Schema.String)),
+  tags: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+const ServiceApproval = Schema.Struct({
+  approved: Schema.optionalKey(Schema.Boolean),
+  autoApproved: Schema.optionalKey(Schema.Boolean),
+});
+const servicePaths = (expected: unknown, actual: unknown) =>
+  changedPaths(expected, actual, "service");
+const serviceProjection = (value: ServiceProps) => ({
+  name: value.name,
+  ports: [...value.ports],
+  ...(value.comment === undefined ? {} : { comment: value.comment }),
+  ...(value.tags === undefined ? {} : { tags: [...value.tags] }),
+});
+const serviceResponseProjection = (value: Schema.Schema.Type<typeof ServiceInfo>) => ({
+  name: value.name,
+  ports: value.ports,
+  ...(value.comment === undefined ? {} : { comment: value.comment }),
+  ...(value.tags === undefined ? {} : { tags: value.tags }),
+});
+
+export const serviceService = Effect.gen(function* serviceService() {
+  const { tailnet } = yield* Credentials;
+  const transport = yield* ServiceTransport;
+  const path = (name: string) =>
+    `/tailnet/${encodeURIComponent(tailnet)}/services/${encodeURIComponent(name)}`;
+  const observe = Effect.fn("Service.observe")(function* observe(
+    name: string,
+    managed: ReturnType<typeof serviceProjection>,
+  ) {
+    const response = yield* transport.request("GET", path(name), undefined, ServiceInfo, {});
+    if (response.body.name === undefined || response.body.addrs === undefined) {
+      return yield* Effect.fail(new InvalidResponse());
+    }
+    return { _managed: managed, addrs: response.body.addrs, name: response.body.name, tailnet };
+  });
+  return {
+    delete: () => Effect.void,
+    diff: Effect.fn("Service.diff")(function* diff({ id, news, olds, output }) {
+      if (!isResolved(news)) {
+        return;
+      }
+      if (!news.name.startsWith("svc:")) {
+        return yield* Effect.fail(new InvalidServiceProps());
+      }
+      const desired = serviceProjection(news);
+      if (olds !== undefined && olds.name !== news.name) {
+        return yield* mismatch("Tailscale.Service", ["service.name"], id);
+      }
+      if (output !== undefined && output.tailnet !== tailnet) {
+        return yield* mismatch("Tailscale.Service", ["tailnet"], id);
+      }
+      if (output !== undefined && deepEqual(olds, news) && !deepEqual(desired, output._managed)) {
+        return yield* mismatch("Tailscale.Service", servicePaths(desired, output._managed), id);
+      }
+      const response = yield* transport
+        .request("GET", path(news.name), undefined, ServiceInfo, {})
+        .pipe(
+          Effect.catchTag("ApiError", (error) =>
+            error.status === 404 ? Effect.succeed(undefined) : Effect.fail(error),
+          ),
+        );
+      if (response === undefined) {
+        return { action: "update" } as const;
+      }
+      const live = serviceResponseProjection(response.body);
+      const expected = olds === undefined ? desired : serviceProjection(olds);
+      if (!deepEqual(expected, live)) {
+        return yield* mismatch("Tailscale.Service", servicePaths(expected, live), id);
+      }
+      if (!deepEqual(desired, live)) {
+        return { action: "update" } as const;
+      }
+    }),
+    nuke: { singleton: true },
+    read: Effect.fn("Service.read")(function* read({ olds, output }) {
+      const managed = serviceProjection(olds);
+      const live = yield* observe(olds.name, managed).pipe(
+        Effect.catchTag("ApiError", (error) =>
+          error.status === 404 ? Effect.succeed(undefined) : Effect.fail(error),
+        ),
+      );
+      if (!live) {
+        return undefined;
+      }
+      return output?.tailnet === tailnet ? live : Unowned(live);
+    }),
+    reconcile: Effect.fn("Service.reconcile")(function* reconcile({ id, news, olds, output }) {
+      if (!news.name.startsWith("svc:")) {
+        return yield* Effect.fail(new InvalidServiceProps());
+      }
+      const desired = serviceProjection(news);
+      if (olds !== undefined && olds.name !== news.name) {
+        return yield* mismatch("Tailscale.Service", ["service.name"], id);
+      }
+      if (output !== undefined && output.tailnet !== tailnet) {
+        return yield* mismatch("Tailscale.Service", ["tailnet"], id);
+      }
+      const existing = yield* transport
+        .request("GET", path(news.name), undefined, ServiceInfo, {})
+        .pipe(
+          Effect.catchTag("ApiError", (error) =>
+            error.status === 404 ? Effect.succeed(undefined) : Effect.fail(error),
+          ),
+        );
+      if (existing === undefined) {
+        yield* transport.request("PUT", path(news.name), desired, ServiceInfo, {});
+        const created = yield* observe(news.name, desired);
+        return created;
+      }
+      const live = serviceResponseProjection(existing.body);
+      const expected =
+        olds !== undefined && output !== undefined ? serviceProjection(olds) : desired;
+      if (!deepEqual(expected, live)) {
+        return yield* mismatch("Tailscale.Service", servicePaths(expected, live), id);
+      }
+      if (deepEqual(desired, live)) {
+        if (existing.body.name === undefined || existing.body.addrs === undefined) {
+          return yield* Effect.fail(new InvalidResponse());
+        }
+        return { _managed: desired, addrs: existing.body.addrs, name: existing.body.name, tailnet };
+      }
+      yield* transport.request("PUT", path(news.name), desired, ServiceInfo, {});
+      const actual = yield* transport.request("GET", path(news.name), undefined, ServiceInfo, {});
+      const projected = serviceResponseProjection(actual.body);
+      if (!deepEqual(desired, projected)) {
+        return yield* mismatch("Tailscale.Service", servicePaths(desired, projected), id);
+      }
+      if (actual.body.name === undefined || actual.body.addrs === undefined) {
+        return yield* Effect.fail(new InvalidResponse());
+      }
+      return { _managed: desired, addrs: actual.body.addrs, name: actual.body.name, tailnet };
+    }),
+  } satisfies Provider.ProviderServiceInput<
+    Service,
+    ServiceTransport,
+    ServiceTransport,
+    never,
+    ServiceTransport
+  >;
+});
+
+export const serviceHostService = Effect.gen(function* serviceHostService() {
+  const { tailnet } = yield* Credentials;
+  const transport = yield* ServiceTransport;
+  const path = (service: string, deviceId: string) =>
+    `/tailnet/${encodeURIComponent(tailnet)}/services/${encodeURIComponent(service)}/device/${encodeURIComponent(deviceId)}/approved`;
+  const read = (service: string, deviceId: string) =>
+    transport.request("GET", path(service, deviceId), undefined, ServiceApproval, {}).pipe(
+      // Effect's typed boundary mapper is the appropriate error adapter here.
+      // oxlint-disable-next-line promise/prefer-await-to-callbacks
+      Effect.mapError((error) => {
+        if (error._tag === "ApiError" && error.status === 403) {
+          return new InsufficientScope({ scope: "devices:core" });
+        }
+        if (error._tag === "ApiError" && error.status === 400) {
+          return new ServiceHostNotAdvertising({ deviceId, service });
+        }
+        return error;
+      }),
+      Effect.flatMap(({ body }) =>
+        body.approved === undefined
+          ? Effect.fail(new InvalidResponse())
+          : Effect.succeed({
+              approved: body.approved,
+              autoApproved: body.autoApproved ?? false,
+              deviceId,
+              service,
+            }),
+      ),
+    );
+  const set = (service: string, deviceId: string, approved: boolean) =>
+    transport.request("POST", path(service, deviceId), { approved }, ServiceApproval, {}).pipe(
+      // Effect's typed boundary mapper is the appropriate error adapter here.
+      // oxlint-disable-next-line promise/prefer-await-to-callbacks
+      Effect.mapError((error) => {
+        if (error._tag === "ApiError" && error.status === 403) {
+          return new InsufficientScope({ scope: "devices:core" });
+        }
+        if (error._tag === "ApiError" && error.status === 400) {
+          return new ServiceHostNotAdvertising({ deviceId, service });
+        }
+        return error;
+      }),
+    );
+  return {
+    delete: Effect.fn("ServiceHost.delete")(function* deleteServiceHost({ output }) {
+      yield* set(output.service, output.deviceId, false);
+    }),
+    diff: Effect.fn("ServiceHost.diff")(function* diff({ news, olds }) {
+      if (!isResolved(news)) {
+        return;
+      }
+      const live = yield* read(news.service, news.deviceId);
+      if (
+        olds !== undefined &&
+        (olds.service !== news.service || olds.deviceId !== news.deviceId)
+      ) {
+        return yield* mismatch("Tailscale.ServiceHost", ["service", "deviceId"]);
+      }
+      if (live.approved) {
+        return;
+      }
+      return { action: "update" } as const;
+    }),
+    nuke: { singleton: true },
+    read: Effect.fn("ServiceHost.read")(function* readServiceHost({ olds, output }) {
+      const identity = output ?? olds;
+      if (identity === undefined) {
+        return undefined;
+      }
+      const live = yield* read(identity.service, identity.deviceId);
+      return output === undefined ? Unowned(live) : live;
+    }),
+    reconcile: Effect.fn("ServiceHost.reconcile")(function* reconcile({ news, olds }) {
+      if (
+        olds !== undefined &&
+        (olds.service !== news.service || olds.deviceId !== news.deviceId)
+      ) {
+        return yield* mismatch("Tailscale.ServiceHost", ["service", "deviceId"]);
+      }
+      const live = yield* read(news.service, news.deviceId);
+      if (live.approved) {
+        return live;
+      }
+      yield* set(news.service, news.deviceId, true);
+      return yield* read(news.service, news.deviceId);
+    }),
+  } satisfies Provider.ProviderServiceInput<
+    ServiceHost,
+    ServiceTransport,
+    ServiceTransport,
+    never,
+    ServiceTransport,
+    ServiceTransport
+  >;
+});
+
 export const deviceTagsService = Effect.sync(() => {
   const observe = Effect.fn("DeviceTags.observe")(function* observe(deviceId: string) {
     const current = yield* Api.getDevice({ deviceId }).pipe(
@@ -591,20 +881,27 @@ export const authKeyService = Effect.gen(function* authKeyService() {
 export const PolicyFileProvider = () => Provider.effect(PolicyFile, policyFileService);
 export const DnsProvider = () => Provider.effect(Dns, dnsService);
 export const SettingsProvider = () => Provider.effect(Settings, settingsService);
+export const ServiceProvider = () => Provider.effect(Service, serviceService);
+export const ServiceHostProvider = () => Provider.effect(ServiceHost, serviceHostService);
 export const DeviceTagsProvider = () => Provider.effect(DeviceTags, deviceTagsService);
 export const AuthKeyProvider = () => Provider.effect(AuthKey, authKeyService);
 export const providerLayer = () =>
   Layer.effect(
     Providers,
-    Provider.collection([PolicyFile, Dns, Settings, DeviceTags, AuthKey]),
+    Provider.collection([PolicyFile, Dns, Settings, Service, ServiceHost, DeviceTags, AuthKey]),
   ).pipe(
     Layer.provide(
       Layer.mergeAll(
         PolicyFileProvider(),
         DnsProvider(),
         SettingsProvider(),
+        ServiceProvider(),
+        ServiceHostProvider(),
         DeviceTagsProvider(),
         AuthKeyProvider(),
       ),
+    ),
+    Layer.provide(
+      Layer.mergeAll(serviceTransportLayer.pipe(Layer.provide(serviceCredentialsFromEnvironment))),
     ),
   );
