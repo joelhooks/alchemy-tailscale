@@ -6,9 +6,13 @@ import type { HttpClientRequest } from "effect/http/HttpClientRequest";
 import { encodeState } from "alchemy/State/StateEncoding";
 import { Unowned } from "alchemy/AdoptPolicy";
 import { describe, expect, it } from "vitest";
-import { Credentials, credentialsFromEnvironment } from "../src/credentials.ts";
+import {
+  Credentials,
+  credentialsFromEnvironment,
+  serviceCredentialsFromEnvironment,
+} from "../src/credentials.ts";
 import type { Transport } from "../src/transport.ts";
-import { transportLayer } from "../src/transport.ts";
+import { ServiceTransport, serviceTransportLayer, transportLayer } from "../src/transport.ts";
 import { ApiError, SecretDeliveryFailed } from "../src/errors.ts";
 import {
   AuthKeySecrets,
@@ -538,6 +542,37 @@ describe("transport and environment auth", () => {
     );
     expect(f.requests[0]?.headers.authorization).toBe("Bearer synthetic-token");
     expect(new URL(f.requests[0]?.url ?? "").pathname).toBe("/api/v2/tailnet/-/acl");
+  });
+  it("uses a separate Services OAuth client without changing the default client", async () => {
+    const f = fake([{ body: { access_token: "synthetic-services-token" } }, { body: {} }]);
+    const configuration = ConfigProvider.layer(
+      ConfigProvider.fromUnknown({
+        TAILSCALE_API_KEY: "synthetic-primary-token",
+        TAILSCALE_SERVICES_OAUTH_CLIENT_ID: "synthetic-services-client",
+        TAILSCALE_SERVICES_OAUTH_CLIENT_SECRET: "synthetic-services-secret",
+        TAILSCALE_TAILNET: "example.com",
+      }),
+    );
+    const layer = serviceTransportLayer.pipe(
+      Layer.provide(serviceCredentialsFromEnvironment),
+      Layer.provide(credentialsFromEnvironment),
+      Layer.provide(f.http),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* useServiceClient() {
+        const transport = yield* ServiceTransport;
+        yield* transport.request(
+          "GET",
+          "/tailnet/example.com/services/svc%3Aexample",
+          undefined,
+          Schema.Struct({}),
+          {},
+        );
+      }).pipe(Effect.provide(layer), Effect.provide(configuration)),
+    );
+    expect(f.requests).toHaveLength(2);
+    expect(f.requests[1]?.headers.authorization).toBe("Bearer synthetic-services-token");
+    expect(new URL(f.requests[0]?.url ?? "").pathname).toBe("/api/v2/oauth/token");
   });
   it("exchanges OAuth client credentials, then uses the access token", async () => {
     const f = fake([{ body: { access_token: "synthetic-access-token" } }, { body: {} }]);

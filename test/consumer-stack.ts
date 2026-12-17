@@ -29,6 +29,16 @@ export default Alchemy.Stack(
     const settings = yield* Tailscale.Settings("Settings", {
       settings: { adminConsoleSessionTimeoutMinutes: 45, devicesAutoUpdatesOn: null },
     });
-    return { device, dns, key, policy, settings };
+    const service = yield* Tailscale.Service("Service", {
+      comment: "Example service",
+      name: "svc:example",
+      ports: ["tcp:443"],
+      tags: ["tag:example"],
+    });
+    const serviceHost = yield* Tailscale.ServiceHost("ServiceHost", {
+      deviceId: "example-device",
+      service: "svc:example",
+    });
+    return { device, dns, key, policy, service, serviceHost, settings };
   }),
 );

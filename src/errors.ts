@@ -58,3 +58,32 @@ export class KeyReplacementRequired extends Schema.TaggedError<KeyReplacementReq
   "KeyReplacementRequired",
   {},
 ) {}
+export class InvalidServiceProps extends Schema.TaggedError<InvalidServiceProps>()(
+  "InvalidServiceProps",
+  {},
+) {
+  override readonly message = "Service names must use the svc: prefix.";
+}
+export class InvalidServiceCredentials extends Schema.TaggedError<InvalidServiceCredentials>()(
+  "InvalidServiceCredentials",
+  {},
+) {
+  override readonly message =
+    "Set both TAILSCALE_SERVICES_OAUTH_CLIENT_ID and TAILSCALE_SERVICES_OAUTH_CLIENT_SECRET, or use TAILSCALE_SERVICES_API_KEY.";
+}
+export class InsufficientScope extends Schema.TaggedError<InsufficientScope>()(
+  "InsufficientScope",
+  { scope: Schema.String },
+) {
+  override get message() {
+    return `The OAuth client needs the ${this.scope} scope for this operation.`;
+  }
+}
+export class ServiceHostNotAdvertising extends Schema.TaggedError<ServiceHostNotAdvertising>()(
+  "ServiceHostNotAdvertising",
+  { deviceId: Schema.String, service: Schema.String },
+) {
+  override get message() {
+    return `Device ${this.deviceId} is not advertising Service ${this.service}; configure it to advertise the Service before managing approval.`;
+  }
+}

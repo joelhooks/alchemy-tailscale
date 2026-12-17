@@ -3,13 +3,15 @@
 Adopt-first Tailscale resources for [Alchemy](https://alchemy.run), using Effect 4.
 This is an unpublished provider prototype. Development tests use synthetic fixtures.
 
-| Resource               | Behavior                                                                                                                                                          |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Tailscale.PolicyFile` | Adopt an exact policy match, then validate and update using the ETag read immediately before writing. Retain on removal.                                          |
-| `Tailscale.DeviceTags` | Adopt existing tags and authorization; update only an existing device. Never create or delete a device. Removal succeeds without changing the device or its tags. |
-| `Tailscale.AuthKey`    | Create auth keys, deliver the one-time secret to an explicit sink, and revoke on removal. Input changes replace the key.                                          |
-| `Tailscale.Dns`        | Read/adopt exact DNS configuration only. Changed writes fail with `UnsafeDnsWrite`. Retain on removal.                                                            |
-| `Tailscale.Settings`   | Adopt an exact match of writable tailnet settings, then PATCH only changed fields after checking for drift. Retain on removal.                                    |
+| Resource                | Behavior                                                                                                                                                          |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Tailscale.PolicyFile`  | Adopt an exact policy match, then validate and update using the ETag read immediately before writing. Retain on removal.                                          |
+| `Tailscale.DeviceTags`  | Adopt existing tags and authorization; update only an existing device. Never create or delete a device. Removal succeeds without changing the device or its tags. |
+| `Tailscale.AuthKey`     | Create auth keys, deliver the one-time secret to an explicit sink, and revoke on removal. Input changes replace the key.                                          |
+| `Tailscale.Dns`         | Read/adopt exact DNS configuration only. Changed writes fail with `UnsafeDnsWrite`. Retain on removal.                                                            |
+| `Tailscale.Settings`    | Adopt an exact match of writable tailnet settings, then PATCH only changed fields after checking for drift. Retain on removal.                                    |
+| `Tailscale.Service`     | Adopt an exact match of name, ports, comment, and tags; expose TailVIP addresses and the MagicDNS service name. Retain on removal.                                |
+| `Tailscale.ServiceHost` | Approve an existing Service host, verify approval, and revoke approval on removal.                                                                                |
 
 ## Environment
 
@@ -115,6 +117,32 @@ with `UnsafeSettingsOmission`; omission in PATCH does not reset a setting. The
 spec does not document a conditional PATCH, so an edit between the final GET
 and PATCH can still race. Avoid console edits during apply. Removal drops only
 the Alchemy entry, with no API call or reset.
+
+### Tailscale Services
+
+`Tailscale.Service` manages the service name (`svc:` prefix), ports, optional
+comment, and optional tags. Its `name` output is the API's Service name;
+`addrs` contains the assigned TailVIP addresses. The vendored GET response has
+no separate DNS-hostname field, so the resource does not derive a MagicDNS
+hostname. Display labels and addresses are read-only. Service adoption and updates require an exact match to recorded
+managed fields, and console drift blocks writes. Removal retains the Service by
+default because deleting it removes its name and address for every caller.
+
+`Tailscale.ServiceHost` takes a `service` name and `deviceId`. The device must
+already advertise the Service. A not-hosting response becomes
+`ServiceHostNotAdvertising`; configure advertisement before applying. The
+resource approves the new host and verifies the result, then revokes approval
+when removed. This supports approve-new-before-remove-old cutovers. Tailscale
+auto-approvers only apply tags; they cannot automatically approve Services.
+
+Service management requires the OAuth scope `services`. `ServiceHost` also
+requires `devices:core` (and `services`). By default, both resources use the
+main credentials. To isolate them behind a Services-only OAuth client, set
+`TAILSCALE_SERVICES_OAUTH_CLIENT_ID` and
+`TAILSCALE_SERVICES_OAUTH_CLIENT_SECRET`; alternatively set
+`TAILSCALE_SERVICES_API_KEY`. These credentials use the same configured tailnet
+as the main client. A 403 from the ServiceHost approval endpoint becomes
+`InsufficientScope({ scope: "devices:core" })`.
 
 ### AuthKey secret delivery
 
