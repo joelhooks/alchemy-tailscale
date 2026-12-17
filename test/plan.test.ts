@@ -436,7 +436,7 @@ const portsFromBody = (value: unknown): string[] | undefined => {
 const serviceFixture = (missing = false, notHosting = false, forbidden = false) => {
   const requests: { method: string; path: string; body?: unknown }[] = [];
   let live = {
-    addrs: ["100.64.0.1", "fd7a:115c:a1e0::1"],
+    addrs: ["192.0.2.1", "2001:db8::1"],
     comment: "Example",
     name: "svc:example",
     ports: ["tcp:443"],
@@ -569,7 +569,7 @@ it("refuses owned Service drift before update", async () => {
       const store = yield* yield* State;
       yield* store.set({ fqn: "Service", stack: "Fixture", stage: "test", value: adopted.state });
       f.setLive({
-        addrs: ["100.64.0.1", "fd7a:115c:a1e0::1"],
+        addrs: ["192.0.2.1", "2001:db8::1"],
         comment: "Changed outside Alchemy",
         name: "svc:example",
         ports: ["tcp:443"],
